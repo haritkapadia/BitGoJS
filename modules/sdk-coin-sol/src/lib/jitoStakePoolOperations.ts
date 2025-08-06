@@ -14,6 +14,14 @@ import assert from 'assert';
 
 export const DEPOSIT_SOL_LAYOUT_CODE = 14;
 
+export function findWithdrawAuthorityProgramAddressSync(programId: PublicKey, stakePoolAddress: PublicKey) {
+  const [withdrawAuthority] = PublicKey.findProgramAddressSync(
+    [stakePoolAddress.toBuffer(), Buffer.from('withdraw')],
+    programId
+  );
+  return withdrawAuthority;
+}
+
 export interface DepositSolInstructionsParams {
   stakePoolAddress: PublicKey;
   from: PublicKey;
@@ -38,10 +46,7 @@ export function depositSolInstructions(
   const { stakePoolAddress, from, lamports } = params;
 
   // findWithdrawAuthorityProgramAddress
-  const [withdrawAuthority] = PublicKey.findProgramAddressSync(
-    [stakePoolAddress.toBuffer(), Buffer.from('withdraw')],
-    STAKE_POOL_PROGRAM_ID
-  );
+  const withdrawAuthority = findWithdrawAuthorityProgramAddressSync(STAKE_POOL_PROGRAM_ID, stakePoolAddress);
 
   const associatedAddress = getAssociatedTokenAddressSync(poolMint, from);
 

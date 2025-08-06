@@ -1,4 +1,4 @@
-import { BaseCoin, NetworkType, SolCoin } from '@bitgo/statics';
+import { BaseCoin, SolCoin } from '@bitgo/statics';
 import {
   createAssociatedTokenAccountInstruction,
   createCloseAccountInstruction,
@@ -6,6 +6,8 @@ import {
   createBurnInstruction,
   createTransferCheckedInstruction,
   TOKEN_2022_PROGRAM_ID,
+  getAssociatedTokenAddressSync,
+  createApproveInstruction,
 } from '@solana/spl-token';
 import {
   Authorized,
@@ -17,18 +19,11 @@ import {
   Transaction,
   TransactionInstruction,
   ComputeBudgetProgram,
+  Keypair,
 } from '@solana/web3.js';
 import assert from 'assert';
 import BigNumber from 'bignumber.js';
-import {
-  InstructionBuilderTypes,
-  JITO_MANAGER_FEE_ACCOUNT,
-  JITO_MANAGER_FEE_ACCOUNT_TESTNET,
-  JITO_STAKE_POOL_RESERVE_ACCOUNT,
-  JITO_STAKE_POOL_RESERVE_ACCOUNT_TESTNET,
-  JITOSOL_MINT_ADDRESS,
-  MEMO_PROGRAM_PK,
-} from './constants';
+import { InstructionBuilderTypes, MEMO_PROGRAM_PK, STAKE_ACCOUNT_RENT_EXEMPT_AMOUNT } from './constants';
 import {
   AtaClose,
   AtaInit,
@@ -49,7 +44,8 @@ import {
   CustomInstruction,
 } from './iface';
 import { getSolTokenFromTokenName, isValidBase64, isValidHex } from './utils';
-import { depositSolInstructions } from './jitoStakePoolOperations';
+import { depositSolInstructions, findWithdrawAuthorityProgramAddressSync } from './jitoStakePoolOperations';
+import { STAKE_POOL_PROGRAM_ID, StakePool, StakePoolInstruction, StakePoolLayout } from '@solana/spl-stake-pool';
 
 /**
  * Construct Solana instructions from instructions params
@@ -73,7 +69,7 @@ export function solInstructionFactory(
     case InstructionBuilderTypes.CreateNonceAccount:
       return createNonceAccountInstruction(instructionToBuild);
     case InstructionBuilderTypes.StakingActivate:
-      return stakingInitializeInstruction(instructionToBuild, coinConfig);
+      return stakingInitializeInstruction(instructionToBuild);
     case InstructionBuilderTypes.StakingDeactivate:
       return stakingDeactivateInstruction(instructionToBuild);
     case InstructionBuilderTypes.StakingWithdraw:
@@ -252,9 +248,9 @@ function createNonceAccountInstruction(data: WalletInit): TransactionInstruction
  * @param {StakingActivate} data - the data to build the instruction
  * @returns {TransactionInstruction[]} An array containing Create Staking Account and Delegate Solana instructions
  */
-function stakingInitializeInstruction(data: StakingActivate, coinConfig: Readonly<BaseCoin>): TransactionInstruction[] {
+function stakingInitializeInstruction(data: StakingActivate): TransactionInstruction[] {
   const {
-    params: { fromAddress, stakingAddress, amount, validator, isMarinade, isJito },
+    params: { fromAddress, stakingAddress, amount, validator, isMarinade, isJito, stakePoolData },
   } = data;
   assert(fromAddress, 'Missing fromAddress param');
   assert(stakingAddress, 'Missing stakingAddress param');
@@ -270,23 +266,18 @@ function stakingInitializeInstruction(data: StakingActivate, coinConfig: Readonl
   const tx = new Transaction();
 
   if (isJito) {
-    const isTestnet = coinConfig.network.type === NetworkType.TESTNET;
-    const stakePoolMint = new PublicKey(JITOSOL_MINT_ADDRESS);
-    const stakePoolReserveStake = new PublicKey(
-      isTestnet ? JITO_STAKE_POOL_RESERVE_ACCOUNT_TESTNET : JITO_STAKE_POOL_RESERVE_ACCOUNT
-    );
-    const stakePoolManagerFeeAccount = new PublicKey(
-      isTestnet ? JITO_MANAGER_FEE_ACCOUNT_TESTNET : JITO_MANAGER_FEE_ACCOUNT
-    );
+    assert(stakePoolData, 'missing stakePoolData param');
+
+    const stakePool: StakePool = StakePoolLayout.decode(Buffer.from(stakePoolData, 'base64'));
     const instructions = depositSolInstructions(
       {
         stakePoolAddress: stakePubkey,
         from: fromPubkey,
         lamports: BigInt(amount),
       },
-      stakePoolMint,
-      stakePoolReserveStake,
-      stakePoolManagerFeeAccount
+      stakePool.poolMint,
+      stakePool.reserveStake,
+      stakePool.managerFeeAccount
     );
     tx.add(...instructions);
   } else if (isMarinade) {
@@ -327,16 +318,83 @@ function stakingInitializeInstruction(data: StakingActivate, coinConfig: Readonl
  */
 function stakingDeactivateInstruction(data: StakingDeactivate): TransactionInstruction[] {
   const {
-    params: { fromAddress, stakingAddress, isMarinade, recipients },
+    params: {
+      fromAddress,
+      stakingAddress,
+      unstakingAddress,
+      validatorAddress,
+      stakePoolData,
+      isMarinade,
+      isJito,
+      recipients,
+      amount,
+    },
   } = data;
   assert(fromAddress, 'Missing fromAddress param');
-  if (!isMarinade) {
-    assert(stakingAddress, 'Missing stakingAddress param');
-  }
+  assert([isMarinade, isJito].filter((x) => x).length <= 1, 'At most one of isMarinade and isJito can be true');
 
-  if (isMarinade) {
+  if (isJito) {
+    assert(stakingAddress, 'Missing stakingAddress param');
+    assert(unstakingAddress, 'Missing unstakingAddress param');
+    assert(validatorAddress, 'Missing validatorAddress param');
+    assert(stakePoolData, 'Missing stakePoolData param');
+    assert(amount, 'Missing tokenAmount param');
+
     const tx = new Transaction();
+
+    const tokenOwner = new PublicKey(fromAddress);
+    const stakePoolAddress = new PublicKey(stakingAddress);
+    const destinationStakeAccount = new PublicKey(unstakingAddress);
+    const withdrawAccountStakeAddress = new PublicKey(validatorAddress);
+
+    const stakePool: StakePool = StakePoolLayout.decode(Buffer.from(stakePoolData, 'base64'));
+
+    // Check spl-token calc_pool_tokens_for_deposit for reference.
+    // Dimensional analysis to show that poolAmount is amount in tokens.
+    // stakePool.poolTokenSupply = T tokens
+    // stakePool.totalLamports = L lamports
+    // amount: = A lamports
+    // poolAmount: (T tokens) / (L lamports) * (A lamports) = (A * T / L) tokens
+    const poolAmount = stakePool.poolTokenSupply.muln(parseInt(amount, 10)).div(stakePool.totalLamports).toNumber();
+
+    const poolTokenAccount = getAssociatedTokenAddressSync(stakePool.poolMint, tokenOwner);
+
+    const userTransferAuthority = Keypair.generate();
+    tx.add(createApproveInstruction(poolTokenAccount, userTransferAuthority.publicKey, tokenOwner, poolAmount));
+
+    tx.add(
+      SystemProgram.createAccount({
+        fromPubkey: tokenOwner,
+        newAccountPubkey: destinationStakeAccount,
+        lamports: STAKE_ACCOUNT_RENT_EXEMPT_AMOUNT,
+        space: StakeProgram.space,
+        programId: StakeProgram.programId,
+      })
+    );
+
+    const withdrawAuthority = findWithdrawAuthorityProgramAddressSync(STAKE_POOL_PROGRAM_ID, stakePoolAddress);
+    tx.add(
+      StakePoolInstruction.withdrawStake({
+        stakePool: stakePoolAddress,
+        validatorList: stakePool.validatorList,
+        validatorStake: withdrawAccountStakeAddress,
+        destinationStake: destinationStakeAccount,
+        destinationStakeAuthority: tokenOwner,
+        sourceTransferAuthority: userTransferAuthority.publicKey,
+        sourcePoolAccount: poolTokenAccount,
+        managerFeeAccount: stakePool.managerFeeAccount,
+        poolMint: stakePool.poolMint,
+        poolTokens: poolAmount,
+        withdrawAuthority,
+      })
+    );
+
+    return tx.instructions;
+  } else if (isMarinade) {
+    assert(stakingAddress, 'Missing stakingAddress param');
     assert(recipients, 'Missing recipients param');
+
+    const tx = new Transaction();
     const toPubkeyAddress = new PublicKey(recipients[0].address || '');
     const transferInstruction = SystemProgram.transfer({
       fromPubkey: new PublicKey(fromAddress),
@@ -346,9 +404,7 @@ function stakingDeactivateInstruction(data: StakingDeactivate): TransactionInstr
 
     tx.add(transferInstruction);
     return tx.instructions;
-  }
-
-  if (data.params.amount && data.params.unstakingAddress) {
+  } else if (data.params.amount && data.params.unstakingAddress) {
     const tx = new Transaction();
     const unstakingAddress = new PublicKey(data.params.unstakingAddress);
 

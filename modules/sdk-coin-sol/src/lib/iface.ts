@@ -116,6 +116,7 @@ export interface StakingActivate {
     validator: string;
     isMarinade?: boolean;
     isJito?: boolean;
+    stakePoolData?: string;
   };
 }
 
@@ -131,7 +132,10 @@ export interface StakingDeactivate {
     stakingAddress: string;
     amount?: string;
     unstakingAddress?: string;
+    validatorAddress?: string;
     isMarinade?: boolean;
+    isJito?: boolean;
+    stakePoolData?: string;
     recipients?: Recipient[];
   };
 }
